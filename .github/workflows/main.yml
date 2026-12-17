@@ -1,0 +1,1090 @@
+package ir.chekyar.pro
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.os.SystemClock
+import android.os.Environment
+import android.Manifest
+import android.os.Build
+import android.content.pm.PackageManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import android.widget.Toast
+import androidx.fragment.app.FragmentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import java.io.File
+import java.io.FileOutputStream
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
+
+private val Navy = Color(0xFF071629)
+private val Panel = Color(0xFF10263F)
+private val Teal = Color(0xFF19C6BD)
+private val Gold = Color(0xFFE8B85B)
+private val Muted = Color(0xFF9EB2C8)
+
+data class Cheque(
+    val id: Long, val bank: String, val serial: String, val issue: String,
+    val due: String, val amount: Long, val words: String, val issuer: String,
+    val payee: String, val sayad: String, val kind: String, val status: String,
+    val imagePath: String, val notes: String, val collected: Long
+)
+
+class ChequeDb(context: Context) : SQLiteOpenHelper(context, "chekyar_pro.db", null, 2) {
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE cheques(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, bank TEXT, serial TEXT, issue TEXT, due TEXT,
+            amount INTEGER, words TEXT, issuer TEXT, payee TEXT, sayad TEXT, kind TEXT,
+            status TEXT, image_path TEXT, notes TEXT, created_at INTEGER, collected INTEGER NOT NULL DEFAULT 0)""")
+        db.execSQL("""CREATE TABLE history(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, cheque_id INTEGER, action TEXT,
+            detail TEXT, created_at INTEGER)""")
+        db.execSQL("""CREATE TABLE people(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, national_id TEXT, phone TEXT,
+            roles TEXT, notes TEXT)""")
+    }
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) db.execSQL("ALTER TABLE cheques ADD COLUMN collected INTEGER NOT NULL DEFAULT 0")
+    }
+    fun insertCheque(v: Map<String,String>, imagePath: String): Long {
+        val cv = ContentValues().apply {
+            put("bank",v["bank"]); put("serial",v["serial"]); put("issue",v["issue"])
+            put("due",v["due"]); put("amount",v["amount"]?.filter { it.isDigit() }?.toLongOrNull() ?: 0L)
+            put("words",v["words"]); put("issuer",v["issuer"]); put("payee",v["payee"])
+            put("sayad",v["sayad"]); put("kind",v["kind"] ?: "دریافتی")
+            put("status","در انتظار"); put("image_path",imagePath); put("notes",v["notes"])
+            put("created_at",System.currentTimeMillis())
+        }
+        val id = writableDatabase.insert("cheques",null,cv)
+        addHistory(id,"ثبت چک","ثبت اولیه چک")
+        return id
+    }
+    fun addHistory(id: Long, action: String, detail: String) {
+        val cv=ContentValues().apply { put("cheque_id",id); put("action",action); put("detail",detail); put("created_at",System.currentTimeMillis()) }
+        writableDatabase.insert("history",null,cv)
+    }
+    fun setStatus(id: Long, status: String, detail: String) {
+        writableDatabase.update("cheques",ContentValues().apply { put("status",status) },"id=?", arrayOf(id.toString()))
+        addHistory(id,status,detail)
+    }
+    fun collectPartial(id: Long, amount: Long): Boolean {
+        if (amount <= 0L) return false
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val row = db.rawQuery("SELECT amount,collected,status FROM cheques WHERE id=?", arrayOf(id.toString())).use { c ->
+                if (!c.moveToFirst()) return false
+                Triple(c.getLong(0), c.getLong(1), c.getString(2) ?: "")
+            }
+            val remaining = (row.first - row.second).coerceAtLeast(0L)
+            if (amount > remaining || row.third == "لغوشده") return false
+            val next = row.second + amount
+            val status = if (next >= row.first) "وصول‌شده" else "وصول جزئی"
+            db.update("cheques", ContentValues().apply { put("collected", next); put("status", status) },
+                "id=?", arrayOf(id.toString()))
+            val cv = ContentValues().apply {
+                put("cheque_id", id); put("action", "وصول جزئی")
+                put("detail", "مبلغ وصول‌شده: $amount ریال؛ مجموع وصول: $next ریال؛ مانده: ${row.first-next} ریال")
+                put("created_at", System.currentTimeMillis())
+            }
+            db.insert("history", null, cv)
+            db.setTransactionSuccessful()
+            return true
+        } finally { db.endTransaction() }
+    }
+    fun transfer(id: Long, newPayee: String): Boolean {
+        if (newPayee.isBlank()) return false
+        val changed = writableDatabase.update("cheques",
+            ContentValues().apply { put("payee", newPayee.trim()) }, "id=?", arrayOf(id.toString()))
+        if (changed > 0) addHistory(id, "انتقال", "ذی‌نفع به ${newPayee.trim()} تغییر کرد")
+        return changed > 0
+    }
+    fun cancel(id: Long, reason: String): Boolean {
+        val changed = writableDatabase.update("cheques",
+            ContentValues().apply { put("status", "لغوشده") }, "id=?", arrayOf(id.toString()))
+        if (changed > 0) addHistory(id, "لغو چک", reason.ifBlank { "لغو با تأیید کاربر" })
+        return changed > 0
+    }
+    fun allCheques(): List<Cheque> {
+        val out= mutableListOf<Cheque>()
+        readableDatabase.rawQuery("SELECT * FROM cheques ORDER BY due ASC, id DESC",null).use { c ->
+            while(c.moveToNext()) out += Cheque(
+                c.getLong(c.getColumnIndexOrThrow("id")),
+                c.getString(c.getColumnIndexOrThrow("bank")) ?: "",
+                c.getString(c.getColumnIndexOrThrow("serial")) ?: "",
+                c.getString(c.getColumnIndexOrThrow("issue")) ?: "",
+                c.getString(c.getColumnIndexOrThrow("due")) ?: "",
+                c.getLong(c.getColumnIndexOrThrow("amount")),
+                c.getString(c.getColumnIndexOrThrow("words")) ?: "",
+                c.getString(c.getColumnIndexOrThrow("issuer")) ?: "",
+                c.getString(c.getColumnIndexOrThrow("payee")) ?: "",
+                c.getString(c.getColumnIndexOrThrow("sayad")) ?: "",
+                c.getString(c.getColumnIndexOrThrow("kind")) ?: "",
+                c.getString(c.getColumnIndexOrThrow("status")) ?: "",
+                c.getString(c.getColumnIndexOrThrow("image_path")) ?: "",
+                c.getString(c.getColumnIndexOrThrow("notes")) ?: "",
+                c.getLong(c.getColumnIndexOrThrow("collected"))
+            )
+        }
+        return out
+    }
+    fun count(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM cheques",null).use { if(it.moveToFirst()) it.getInt(0) else 0 }
+    fun total(): Long = readableDatabase.rawQuery("SELECT COALESCE(SUM(amount),0) FROM cheques",null).use { if(it.moveToFirst()) it.getLong(0) else 0L }
+    fun addPerson(name:String,nid:String,phone:String,roles:String) {
+        writableDatabase.insert("people",null,ContentValues().apply { put("name",name);put("national_id",nid);put("phone",phone);put("roles",roles) })
+    }
+    fun people(): List<String> = readableDatabase.rawQuery("SELECT name || ' — ' || phone FROM people ORDER BY name",null).use { c -> buildList { while(c.moveToNext()) add(c.getString(0)) } }
+    fun history(id:Long): List<String> = readableDatabase.rawQuery("SELECT action || ' — ' || detail FROM history WHERE cheque_id=? ORDER BY id DESC",arrayOf(id.toString())).use { c -> buildList { while(c.moveToNext()) add(c.getString(0)) } }
+    fun checkpoint() {
+        writableDatabase.rawQuery("PRAGMA wal_checkpoint(FULL)", null).use { }
+    }
+    fun exportCsv(rows: List<Cheque> = allCheques()): String {
+        return buildString {
+            append("شناسه,بانک,شماره,تاریخ صدور,سررسید,مبلغ ریال,صادرکننده,دریافت‌کننده,شناسه صیادی,نوع,وضعیت,وصول‌شده,مانده\n")
+            rows.forEach { q ->
+                val settled = if (q.status == "وصول‌شده" || q.status == "پرداخت‌شده") q.amount else q.collected.coerceIn(0L, q.amount)
+                val balance = if (q.status == "لغوشده" || q.status == "وصول‌شده" || q.status == "پرداخت‌شده") 0L else (q.amount-settled).coerceAtLeast(0L)
+                append(listOf(q.id,q.bank,q.serial,q.issue,q.due,q.amount,q.issuer,q.payee,q.sayad,q.kind,q.status,settled,balance).joinToString(",") { "\"${it.toString().replace("\"","\"\"")}\"" }).append("\n") }
+        }
+    }
+}
+
+
+private object SecureBackup {
+    private const val MAGIC = "CHKYAR1"
+    fun create(context: Context, db: ChequeDb, password: String): ByteArray {
+        require(password.length >= 8) { "گذرواژه پشتیبان باید حداقل ۸ نویسه باشد" }
+        db.checkpoint()
+        val raw = ByteArrayOutputStream()
+        ZipOutputStream(raw).use { zip ->
+            val dbFile = context.getDatabasePath("chekyar_pro.db")
+            require(dbFile.exists()) { "پایگاه داده پیدا نشد" }
+            zip.putNextEntry(ZipEntry("chekyar_pro.db"))
+            dbFile.inputStream().use { it.copyTo(zip) }
+            zip.closeEntry()
+            context.filesDir.listFiles()?.filter { it.isFile && it.name.startsWith("cheque_") && it.extension == "jpg" }?.forEach { file ->
+                zip.putNextEntry(ZipEntry("images/${file.name}"))
+                file.inputStream().use { it.copyTo(zip) }
+                zip.closeEntry()
+            }
+        }
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val key = derive(password, salt)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        val encrypted = cipher.doFinal(raw.toByteArray())
+        return ByteArrayOutputStream().apply {
+            write(MAGIC.toByteArray(Charsets.US_ASCII)); write(salt); write(iv); write(encrypted)
+        }.toByteArray()
+    }
+    fun restore(context: Context, encrypted: ByteArray, password: String) {
+        require(password.length >= 8) { "گذرواژه باید حداقل ۸ نویسه باشد" }
+        val magic = MAGIC.toByteArray(Charsets.US_ASCII)
+        require(encrypted.size > magic.size + 28 && encrypted.copyOfRange(0, magic.size).contentEquals(magic)) { "فایل پشتیبان معتبر نیست" }
+        val salt = encrypted.copyOfRange(magic.size, magic.size + 16)
+        val iv = encrypted.copyOfRange(magic.size + 16, magic.size + 28)
+        val payload = encrypted.copyOfRange(magic.size + 28, encrypted.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, derive(password, salt), GCMParameterSpec(128, iv))
+        val plain = cipher.doFinal(payload) // GCM authenticates password and payload
+        val temp = File(context.cacheDir, "restore_${System.currentTimeMillis()}")
+        temp.mkdirs()
+        var dbFound = false
+        try {
+            ZipInputStream(ByteArrayInputStream(plain)).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    val name = entry.name.replace("\\\\", "/")
+                    require(!name.startsWith("/") && !name.split("/").contains("..")) { "مسیر نامعتبر در فایل پشتیبان" }
+                    if (name == "chekyar_pro.db" || (name.startsWith("images/") && name.endsWith(".jpg"))) {
+                        val out = File(temp, name)
+                        out.parentFile?.mkdirs()
+                        out.outputStream().use { zip.copyTo(it) }
+                        if (name == "chekyar_pro.db") dbFound = true
+                    }
+                    zip.closeEntry()
+                }
+            }
+            require(dbFound) { "فایل پایگاه داده در پشتیبان وجود ندارد" }
+            val db = context.getDatabasePath("chekyar_pro.db")
+            db.parentFile?.mkdirs()
+            // Keep a recoverable pre-restore copy until replacement is complete.
+            val liveWal = File(db.path + "-wal"); val liveShm = File(db.path + "-shm")
+            liveWal.delete(); liveShm.delete()
+            val staged = File(temp, "chekyar_pro.db")
+            staged.copyTo(db, overwrite = true)
+            temp.listFiles()?.filter { it.isDirectory && it.name == "images" }?.firstOrNull()?.listFiles()?.forEach { image ->
+                image.copyTo(File(context.filesDir, image.name), overwrite = true)
+            }
+        } finally { temp.deleteRecursively() }
+    }
+    private fun derive(password: String, salt: ByteArray): SecretKeySpec {
+        val spec = PBEKeySpec(password.toCharArray(), salt, 180_000, 256)
+        val bytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        spec.clearPassword()
+        return SecretKeySpec(bytes, "AES")
+    }
+}
+
+enum class Page(val title:String) {
+    HOME("داشبورد"), SCAN("اسکن هوشمند چک"), REVIEW("بازبینی اطلاعات چک"), LIST("فهرست چک‌ها"),
+    MANUAL("ثبت دستی چک"), PEOPLE("مدیریت اشخاص"), DETAIL("جزئیات چک"), CALENDAR("سررسیدها و یادآوری"),
+    REPORTS("گزارش‌ها"), ASSISTANT("دستیار مالی"), OPERATIONS("عملیات چک"), BACKUP("پشتیبان‌گیری"),
+    SECURITY("تنظیمات و امنیت"), OCR("مرکز OCR"), ABOUT("درباره چک‌یار")
+}
+
+
+private object AppSecurity {
+    private const val PREF = "chekyar_security"
+    private const val KEY_SALT = "pin_salt"
+    private const val KEY_HASH = "pin_hash"
+    private const val KEY_TIMEOUT = "lock_timeout"
+    private const val KEY_LAST_BACKGROUND = "last_background"
+    private const val KEY_BIOMETRIC = "biometric_enabled"
+    fun biometricEnabled(context: Context) = prefs(context).getBoolean(KEY_BIOMETRIC, false)
+    fun setBiometricEnabled(context: Context, enabled: Boolean) { prefs(context).edit().putBoolean(KEY_BIOMETRIC, enabled).apply() }
+    fun prefs(context: Context) = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+    fun configured(context: Context) = prefs(context).contains(KEY_HASH)
+    fun timeout(context: Context): Long = prefs(context).getLong(KEY_TIMEOUT, 60_000L)
+    fun setTimeout(context: Context, value: Long) { prefs(context).edit().putLong(KEY_TIMEOUT, value).apply() }
+    fun setPin(context: Context, pin: String) {
+        require(pin.length in 4..12 && pin.all { it.isDigit() }) { "رمز باید ۴ تا ۱۲ رقم باشد" }
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val spec = PBEKeySpec(pin.toCharArray(), salt, 180_000, 256)
+        val hash = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        spec.clearPassword()
+        prefs(context).edit().putString(KEY_SALT, android.util.Base64.encodeToString(salt, android.util.Base64.NO_WRAP))
+            .putString(KEY_HASH, android.util.Base64.encodeToString(hash, android.util.Base64.NO_WRAP)).apply()
+    }
+    fun verify(context: Context, pin: String): Boolean = runCatching {
+        val p = prefs(context)
+        val salt = android.util.Base64.decode(p.getString(KEY_SALT, "") ?: "", android.util.Base64.DEFAULT)
+        val expected = android.util.Base64.decode(p.getString(KEY_HASH, "") ?: "", android.util.Base64.DEFAULT)
+        val spec = PBEKeySpec(pin.toCharArray(), salt, 180_000, 256)
+        val actual = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        spec.clearPassword()
+        java.security.MessageDigest.isEqual(expected, actual)
+    }.getOrDefault(false)
+    fun markBackground(context: Context) { prefs(context).edit().putLong(KEY_LAST_BACKGROUND, SystemClock.elapsedRealtime()).apply() }
+    fun shouldLock(context: Context): Boolean {
+        if (!configured(context)) return false
+        val timeout = timeout(context)
+        if (timeout == -1L) return false
+        val last = prefs(context).getLong(KEY_LAST_BACKGROUND, 0L)
+        return last == 0L || SystemClock.elapsedRealtime() - last >= timeout
+    }
+}
+
+class MainActivity : FragmentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); setContent { ChekYarApp(ChequeDb(this), this) } }
+    override fun onStop() { AppSecurity.markBackground(this); super.onStop() }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChekYarApp(db: ChequeDb, activity: MainActivity) {
+    var page by remember { mutableStateOf(Page.HOME) }
+    var drawer by remember { mutableStateOf(false) }
+    var imagePath by remember { mutableStateOf("") }
+    var selectedId by remember { mutableLongStateOf(0L) }
+    var refresh by remember { mutableIntStateOf(0) }
+    val context= LocalContext.current
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        Toast.makeText(context, if (granted) "اجازه اعلان فعال شد" else "اعلان‌ها در تنظیمات گوشی مسدود هستند", Toast.LENGTH_LONG).show()
+    }
+    LaunchedEffect(refresh) { ChequeReminders.scheduleAll(context) }
+    val fields= remember { mutableStateMapOf<String,String>() }
+    val ocrScope = rememberCoroutineScope()
+    var ocrRunning by remember { mutableStateOf(false) }
+    var ocrStatus by remember { mutableStateOf("") }
+    var ocrRawText by remember { mutableStateOf("") }
+    var ocrPersianConfidence by remember { mutableIntStateOf(-1) }
+    var ocrEnglishConfidence by remember { mutableIntStateOf(-1) }
+    var ocrBankEvidence by remember { mutableStateOf("") }
+    var ocrOrientation by remember { mutableIntStateOf(-1) }
+    val gallery= rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if(uri!=null) {
+            imagePath=copyImage(context,uri)
+            ocrRawText=""; ocrPersianConfidence=-1; ocrEnglishConfidence=-1; ocrBankEvidence=""; ocrOrientation=-1; ocrStatus=""
+            fields.clear()
+        }
+    }
+    var pendingCameraPath by remember { mutableStateOf("") }
+    val camera= rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        if(success && pendingCameraPath.isNotBlank() && File(pendingCameraPath).exists()) {
+            imagePath=pendingCameraPath
+            ocrRawText=""; ocrPersianConfidence=-1; ocrEnglishConfidence=-1; ocrBankEvidence=""; ocrOrientation=-1; ocrStatus=""
+            fields.clear()
+        } else {
+            pendingCameraPath=""
+            Toast.makeText(context,"ثبت تصویر انجام نشد؛ دوباره تلاش کنید.",Toast.LENGTH_SHORT).show()
+        }
+    }
+    var csvRows by remember { mutableStateOf<List<Cheque>?>(null) }
+    val export= rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if(uri!=null) runCatching { context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write("\uFEFF"+db.exportCsv(csvRows ?: db.allCheques())) } }
+            .onSuccess { Toast.makeText(context,"گزارش ذخیره شد",Toast.LENGTH_SHORT).show() }
+            .onFailure { Toast.makeText(context,"خطا در ذخیره گزارش",Toast.LENGTH_SHORT).show() }
+    }
+    var backupPassword by remember { mutableStateOf("") }
+    var backupMessage by remember { mutableStateOf("") }
+    val createBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri != null) runCatching {
+            val bytes = SecureBackup.create(context, db, backupPassword)
+            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("امکان نوشتن فایل نیست")
+        }.onSuccess { backupMessage = "پشتیبان رمزگذاری‌شده ذخیره شد" }
+         .onFailure { backupMessage = "خطا: ${it.message}" }
+    }
+    val restoreBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) runCatching {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("خواندن فایل ممکن نیست")
+            db.close()
+            SecureBackup.restore(context, bytes, backupPassword)
+        }.onSuccess { backupMessage = "بازیابی انجام شد؛ برنامه را یک‌بار ببندید و دوباره باز کنید"; refresh++ }
+         .onFailure { backupMessage = "بازیابی ناموفق: ${it.message}" }
+    }
+    val cheques= remember(refresh) { db.allCheques() }
+    var reportPeriod by remember { mutableStateOf("همه") }
+    val todayForReports = remember { java.time.LocalDate.now() }
+    val reportRows = remember(cheques, reportPeriod) {
+        if (reportPeriod == "همه") cheques
+        else {
+            val months = when (reportPeriod) { "۱ ماه" -> 1L; "۳ ماه" -> 3L; "۶ ماه" -> 6L; else -> 12L }
+            val from = todayForReports.minusMonths(months)
+            cheques.filter { q ->
+                val dueDate = ChequeReminders.parseJalaliDate(q.due)
+                dueDate != null && !dueDate.isBefore(from) && !dueDate.isAfter(todayForReports)
+            }
+        }
+    }
+    val people= remember(refresh) { db.people() }
+    var unlocked by remember { mutableStateOf(!AppSecurity.configured(context)) }
+    var securityRefresh by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { if (AppSecurity.configured(context)) unlocked = !AppSecurity.shouldLock(context) }
+    if (!unlocked) {
+        SecurityGate(context, activity, onUnlocked = { unlocked = true }, onPinChanged = { securityRefresh++ })
+        return
+    }
+    MaterialTheme(colorScheme=darkColorScheme(primary=Teal,secondary=Gold,background=Navy,surface=Panel,onSurface=Color.White)) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            val drawerState = rememberDrawerState(DrawerValue.Closed)
+            LaunchedEffect(drawer) { if (drawer) drawerState.open() else drawerState.close() }
+            ModalNavigationDrawer(
+                drawerState= drawerState,
+                gesturesEnabled=true,
+                drawerContent={
+                    ModalDrawerSheet(drawerContainerColor=Panel) {
+                        Text("چک‌یار حرفه‌ای",Modifier.padding(20.dp),color=Gold,fontSize=22.sp,fontWeight=FontWeight.Bold)
+                        Page.values().forEach { p ->
+                            NavigationDrawerItem(label={Text(p.title)},selected=page==p,
+                                onClick={page=p;drawer=false},
+                                modifier=Modifier.padding(horizontal=8.dp),
+                                colors=NavigationDrawerItemDefaults.colors(selectedContainerColor=Teal.copy(.16f),selectedTextColor=Teal,unselectedTextColor=Color.White))
+                        }
+                    }
+                }
+            ) {
+                Scaffold(containerColor=Navy,topBar={
+                    TopAppBar(title={Column { Text("چک‌یار",color=Color.White,fontWeight=FontWeight.Bold); Text(page.title,color=Muted,fontSize=12.sp) }},
+                        navigationIcon={IconButton(onClick={drawer=true}){Icon(Icons.Default.Menu,null,tint=Gold)}},
+                        actions={IconButton(onClick={page=Page.HOME}){Icon(Icons.Default.Home,null,tint=Teal)}},
+                        colors=TopAppBarDefaults.topAppBarColors(containerColor=Navy))
+                }) { pad ->
+                    LazyColumn(Modifier.fillMaxSize().padding(pad).padding(horizontal=16.dp),
+                        contentPadding=PaddingValues(bottom=30.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                        item { Spacer(Modifier.height(4.dp)); HeaderCard(page) }
+                        when(page) {
+                            Page.HOME -> {
+                                item { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                    Metric("تعداد چک‌ها",db.count().toString(),Modifier.weight(1f))
+                                    Metric("مجموع مبلغ (ریال)",db.total().toString(),Modifier.weight(1f))
+                                } }
+                                item { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                    Metric("در انتظار",cheques.count{it.status=="در انتظار"}.toString(),Modifier.weight(1f))
+                                    Metric("وصول‌شده",cheques.count{it.status=="وصول‌شده"}.toString(),Modifier.weight(1f))
+                                } }
+                                item { ActionCard("اسکن هوشمند چک","انتخاب عکس یا ثبت تصویر روی چک",Icons.Default.CameraAlt){page=Page.SCAN} }
+                                item { ActionCard("ثبت دستی چک","ثبت اطلاعات چک بدون تصویر",Icons.Default.Edit){fields.clear();page=Page.MANUAL} }
+                                item { ActionCard("فهرست چک‌ها","مشاهده و مدیریت چک‌های ثبت‌شده",Icons.Default.ReceiptLong){page=Page.LIST} }
+                                item { ActionCard("گزارش‌ها","خروجی CSV قابل بازشدن در Excel",Icons.Default.BarChart){page=Page.REPORTS} }
+                            }
+                            Page.SCAN -> {
+                                item { InfoCard("اسکن هوشمند روی چک","تصویر را تا حد امکان صاف، بدون بازتاب نور و با وضوح بالا ثبت کنید. موتور OCR فارسی و انگلیسی روی خود گوشی اجرا می‌شود و تصویر به اینترنت ارسال نمی‌شود.") }
+                                item { ActionCard("انتخاب تصویر از گالری","انتخاب عکس روی چک",Icons.Default.PhotoLibrary){
+                                    gallery.launch("image/*"); ocrStatus=""
+                                } }
+                                item { ActionCard("باز کردن دوربین","ثبت تصویر با وضوح کامل برای OCR",Icons.Default.CameraAlt){
+                                    runCatching {
+                                        val dir = File(context.filesDir, "scans").apply { mkdirs() }
+                                        val file = File(dir, "cheque_scan_${System.currentTimeMillis()}.jpg")
+                                        pendingCameraPath = file.absolutePath
+                                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                        camera.launch(uri)
+                                        ocrStatus=""
+                                    }.onFailure {
+                                        Toast.makeText(context,"خطا در آماده‌سازی دوربین: ${it.message}",Toast.LENGTH_LONG).show()
+                                    }
+                                } }
+                                if(imagePath.isNotBlank()) {
+                                    item { LocalImageCard(imagePath) }
+                                    item {
+                                        Button(
+                                            onClick = {
+                                                if (!ocrRunning) {
+                                                    ocrRunning = true
+                                                    ocrStatus = "در حال آماده‌سازی مدل فارسی و تحلیل تصویر..."
+                                                    ocrScope.launch {
+                                                        val outcome = withContext(Dispatchers.IO) {
+                                                            runCatching { ChequeOcr.recognize(context, imagePath) }
+                                                        }
+                                                        ocrRunning = false
+                                                        outcome.onSuccess { r ->
+                                                            ocrRawText = r.rawText
+                                                            ocrPersianConfidence = r.persianConfidence
+                                                            ocrEnglishConfidence = r.englishConfidence
+                                                            ocrBankEvidence = r.fieldEvidence.entries.joinToString("\n") { (k,v) -> "$k: $v" }
+                                                            ocrOrientation = r.detectedOrientation
+                                                            fields.clear()
+                                                            r.bank?.let { fields["bank"] = it }
+                                                            r.serial?.let { fields["serial"] = it }
+                                                            r.issueDate?.let { fields["issue"] = it }
+                                                            r.dueDate?.let { fields["due"] = it }
+                                                            r.amount?.let { fields["amount"] = it }
+                                                            r.sayad?.let { fields["sayad"] = it }
+                                                            ocrStatus = if (r.rawText.isBlank()) "متنی از تصویر استخراج نشد؛ عکس واضح‌تر و بدون زاویه بگیرید."
+                                                            else "تحلیل انجام شد. فیلدهای پیشنهادی وارد فرم بازبینی شدند؛ قبل از ذخیره همه موارد را کنترل کنید."
+                                                        }.onFailure { error ->
+                                                            ocrStatus = "اجرای OCR ناموفق بود: ${error.message ?: "خطای نامشخص"}"
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            enabled = !ocrRunning,
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            if (ocrRunning) CircularProgressIndicator(modifier=Modifier.size(18.dp), strokeWidth=2.dp)
+                                            else Icon(Icons.Default.DocumentScanner, contentDescription=null)
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(if(ocrRunning) "در حال تشخیص..." else "استخراج اطلاعات با OCR")
+                                        }
+                                    }
+                                    if(ocrStatus.isNotBlank()) item { InfoCard("نتیجه OCR",ocrStatus) }
+                                    if(ocrPersianConfidence >= 0) item {
+                                        InfoCard("اطمینان موتور OCR","فارسی: $ocrPersianConfidence از ۱۰۰\nانگلیسی: $ocrEnglishConfidence از ۱۰۰\nاین اعداد اطمینان خروجی موتور برای هر زبان هستند، نه تضمین صحت هر فیلد.")
+                                    }
+                                    if(ocrBankEvidence.isNotBlank()) item { InfoCard("تحلیل نواحی اختصاصی قالب بانک", "جهت اصلاح‌شده: ${ocrOrientation} درجه\n$ocrBankEvidence") }
+                                    if(ocrRawText.isNotBlank()) item {
+                                        InfoCard("متن خام تشخیص‌داده‌شده",ocrRawText)
+                                    }
+                                    if(ocrRawText.isNotBlank()) item {
+                                        ActionCard("بازبینی و اصلاح فیلدها","مقادیر استخراج‌شده را کنترل و تکمیل کنید",Icons.Default.Edit){
+                                            page=Page.REVIEW
+                                        }
+                                    }
+                                    item { ActionCard("ورود دستی / بازبینی","ادامه به فرم قابل ویرایش",Icons.Default.ArrowForward){
+                                        if(ocrRawText.isBlank()) fields.clear()
+                                        page=Page.REVIEW
+                                    } }
+                                    item { ActionCard("حذف تصویر","انتخاب تصویر دیگر",Icons.Default.Delete){
+                                        imagePath=""; ocrRawText=""; ocrPersianConfidence=-1; ocrEnglishConfidence=-1; ocrBankEvidence=""; ocrOrientation=-1; ocrStatus=""
+                                    } }
+                                } else item { InfoCard("تصویری انتخاب نشده","برای شروع OCR ابتدا عکس روی چک را انتخاب یا ثبت کنید.") }
+                                item { InfoCard("محدودیت مهم","OCR چاپی و متن‌های واضح را بهتر می‌خواند. دست‌خط، اعداد روی زمینه شلوغ، مهر و امضا ممکن است اشتباه تشخیص داده شوند. هیچ فیلدی بدون بازبینی شما نباید مبنای ثبت نهایی قرار گیرد.") }
+                            }
+                            Page.REVIEW, Page.MANUAL -> {
+                                val isReview=page==Page.REVIEW
+                                if(isReview && imagePath.isNotBlank()) item { LocalImageCard(imagePath) }
+                                item { InfoCard(if(isReview)"بازبینی اطلاعات استخراج‌شده" else "اطلاعات چک","مقادیر پیشنهادی OCR صرفاً پیش‌نویس هستند. همه فیلدها را با تصویر اصلی تطبیق دهید؛ اعداد فارسی و انگلیسی قابل ورود هستند.") }
+                                if(isReview && ocrRawText.isNotBlank()) item {
+                                    InfoCard("متن کامل OCR","اطمینان فارسی: ${ocrPersianConfidence.coerceAtLeast(0)} از ۱۰۰ | انگلیسی: ${ocrEnglishConfidence.coerceAtLeast(0)} از ۱۰۰\n\n$ocrRawText")
+                                }
+                                val labels=listOf("bank" to "نام بانک","serial" to "شماره چک","issue" to "تاریخ صدور شمسی","due" to "تاریخ سررسید شمسی","amount" to "مبلغ به ریال","words" to "مبلغ به حروف","issuer" to "نام صادرکننده","payee" to "نام دریافت‌کننده","sayad" to "شناسه صیادی ۱۶ رقمی","kind" to "نوع چک (دریافتی/پرداختی)","notes" to "توضیحات")
+                                labels.forEach { (key,label) -> item {
+                                    OutlinedTextField(value=fields[key] ?: "",onValueChange={fields[key]=it},
+                                        label={Text(label)},modifier=Modifier.fillMaxWidth(),singleLine=key!="notes",
+                                        minLines=if(key=="notes")2 else 1,
+                                        colors=OutlinedTextFieldDefaults.colors(focusedBorderColor=Teal,unfocusedBorderColor=Muted))
+                                } }
+                                item { ActionCard("ذخیره چک","ذخیره اطلاعات در پایگاه داده محلی گوشی",Icons.Default.Save) {
+                                    val amount=(fields["amount"] ?: "").filter{it.isDigit()}
+                                    if(fields["bank"].isNullOrBlank() || fields["due"].isNullOrBlank() || amount.isBlank()) {
+                                        Toast.makeText(context,"نام بانک، سررسید و مبلغ را وارد کنید",Toast.LENGTH_LONG).show()
+                                    } else {
+                                        val id=db.insertCheque(fields.toMap(),imagePath)
+                                        selectedId=id; refresh++; fields.clear(); imagePath=""; ocrRawText=""; ocrPersianConfidence=-1; ocrEnglishConfidence=-1; ocrBankEvidence=""; ocrOrientation=-1; ocrStatus=""; page=Page.DETAIL
+                                        Toast.makeText(context,"چک با شناسه $id ذخیره شد",Toast.LENGTH_SHORT).show()
+                                    }
+                                } }
+                            }
+                            Page.LIST -> {
+                                item { InfoCard("فهرست محلی","${cheques.size} چک در حافظه این گوشی ثبت شده است.") }
+                                if(cheques.isEmpty()) item { InfoCard("فهرست خالی است","از گزینه ثبت دستی یا اسکن برای افزودن اولین چک استفاده کنید.") }
+                                items(cheques,key={it.id}) { q ->
+                                    Card(colors=CardDefaults.cardColors(containerColor=Panel),shape=RoundedCornerShape(18.dp),modifier=Modifier.fillMaxWidth().clickable{selectedId=q.id;page=Page.DETAIL}) {
+                                        Column(Modifier.padding(14.dp),horizontalAlignment=Alignment.End) {
+                                            Text("${q.bank} | ${q.amount} ریال",color=Gold,fontWeight=FontWeight.Bold)
+                                            Text("سررسید: ${q.due}   •   ${q.kind}",color=Color.White)
+                                            Text("${q.payee}  —  ${q.status}",color=Muted,fontSize=12.sp)
+                                        }
+                                    }
+                                }
+                                item { ActionCard("ثبت چک جدید","ورود دستی",Icons.Default.Add){fields.clear();page=Page.MANUAL} }
+                            }
+                            Page.DETAIL -> {
+                                val q=cheques.firstOrNull{it.id==selectedId}
+                                if(q==null) item { InfoCard("چکی انتخاب نشده","از فهرست چک‌ها یک مورد را انتخاب کنید.") }
+                                else {
+                                    item { InfoCard("${q.bank} — ${q.amount} ریال","شماره: ${q.serial}\nصدور: ${q.issue}\nسررسید: ${q.due}\nصادرکننده: ${q.issuer}\nدریافت‌کننده: ${q.payee}\nشناسه صیادی: ${q.sayad}\nوضعیت: ${q.status}\nیادداشت: ${q.notes}") }
+                                    if(q.imagePath.isNotBlank()) item { LocalImageCard(q.imagePath) }
+                                    item { Text("عملیات",color=Teal,fontWeight=FontWeight.Bold) }
+                                    item { InfoCard("وضعیت وصول","مبلغ کل: ${q.amount} ریال\\nوصول‌شده: ${q.collected} ریال\\nمانده: ${(q.amount-q.collected).coerceAtLeast(0)} ریال") }
+                                    var partialAmount by remember(q.id) { mutableStateOf("") }
+                                    item {
+                                        OutlinedTextField(value=partialAmount, onValueChange={partialAmount=it},
+                                            label={Text("مبلغ وصول جزئی (ریال)")}, modifier=Modifier.fillMaxWidth())
+                                    }
+                                    item { ActionCard("ثبت وصول جزئی","محاسبه خودکار مانده و ثبت در تاریخچه",Icons.Default.Payments) {
+                                        val n = partialAmount.filter { it.isDigit() }.toLongOrNull()
+                                        if (n != null && db.collectPartial(q.id,n)) { refresh++; partialAmount="" }
+                                        else Toast.makeText(context,"مبلغ نامعتبر است یا از مانده بیشتر است",Toast.LENGTH_LONG).show()
+                                    } }
+                                    var transferTo by remember(q.id) { mutableStateOf("") }
+                                    item { OutlinedTextField(value=transferTo,onValueChange={transferTo=it},
+                                        label={Text("نام ذی‌نفع جدید برای انتقال")},modifier=Modifier.fillMaxWidth()) }
+                                    item { ActionCard("ثبت انتقال چک","تغییر ذی‌نفع همراه با حفظ سابقه",Icons.Default.SwapHoriz) {
+                                        if(db.transfer(q.id,transferTo)){refresh++;transferTo=""}
+                                        else Toast.makeText(context,"نام ذی‌نفع را وارد کنید",Toast.LENGTH_SHORT).show()
+                                    } }
+                                    item { ActionCard("ثبت وصول کامل","تغییر وضعیت و ثبت در تاریخچه",Icons.Default.CheckCircle){db.setStatus(q.id,"وصول‌شده","وصول کامل ثبت شد");refresh++} }
+                                    item { ActionCard("ثبت برگشت","ثبت وضعیت برگشتی",Icons.Default.Warning){db.setStatus(q.id,"برگشتی","برگشت چک ثبت شد");refresh++} }
+                                    item { ActionCard("علامت‌گذاری به‌عنوان پرداخت‌شده","ثبت پرداخت",Icons.Default.Payment){db.setStatus(q.id,"پرداخت‌شده","پرداخت ثبت شد");refresh++} }
+                                    item { ActionCard("لغو چک","ثبت لغو؛ سوابق قبلی حذف نمی‌شوند",Icons.Default.Cancel) {
+                                        db.cancel(q.id,"لغو از صفحه جزئیات")
+                                        refresh++
+                                    } }
+                                    item { Text("تاریخچه عملیات",color=Teal,fontWeight=FontWeight.Bold) }
+                                    items(db.history(q.id)) { h -> InfoCard("رویداد",h) }
+                                }
+                            }
+                            Page.PEOPLE -> {
+                                var name by remember { mutableStateOf("") }; var nid by remember { mutableStateOf("") }; var phone by remember { mutableStateOf("") }; var roles by remember { mutableStateOf("صادرکننده / دریافت‌کننده") }
+                                item { OutlinedTextField(name,{name=it},label={Text("نام شخص یا شرکت")},modifier=Modifier.fillMaxWidth()) }
+                                item { OutlinedTextField(nid,{nid=it},label={Text("کد ملی / شناسه ملی")},modifier=Modifier.fillMaxWidth()) }
+                                item { OutlinedTextField(phone,{phone=it},label={Text("شماره تماس")},modifier=Modifier.fillMaxWidth()) }
+                                item { OutlinedTextField(roles,{roles=it},label={Text("نقش‌ها")},modifier=Modifier.fillMaxWidth()) }
+                                item { ActionCard("ذخیره پرونده شخص","ذخیره محلی",Icons.Default.PersonAdd){if(name.isNotBlank()){db.addPerson(name,nid,phone,roles);refresh++;name="";nid="";phone=""}} }
+                                items(people) { InfoCard("پرونده شخص",it) }
+                            }
+                            Page.REPORTS -> {
+                                item {
+                                    Text("بازه گزارش بر اساس تاریخ سررسید", color=Teal, fontWeight=FontWeight.Bold)
+                                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                                        listOf("همه","۱ ماه","۳ ماه","۶ ماه","۱ سال").forEach { period ->
+                                            FilterChip(selected=reportPeriod==period, onClick={reportPeriod=period}, label={Text(period)})
+                                        }
+                                    }
+                                }
+                                item { ReportDashboard(reportRows, cheques) }
+                                item { ActionCard("خروجی Excel / CSV همین بازه","فقط چک‌های انتخاب‌شده در گزارش صادر می‌شوند",Icons.Default.FileDownload){
+                                    csvRows = reportRows
+                                    export.launch("ChekYar-Report-${reportPeriod}.csv")
+                                } }
+                                item { InfoCard("روش محاسبه","گزارش دوره‌ای بر اساس تاریخ سررسید شمسی و در بازه گذشته تا امروز فیلتر می‌شود. چک‌هایی که تاریخ سررسید معتبر ندارند فقط در بازه «همه» دیده می‌شوند. مبالغ به ریال هستند و وصول جزئی از مبلغ وصول‌شده کسر می‌شود.") }
+                            }
+                            Page.CALENDAR -> {
+                                val upcoming=cheques.filter{it.status=="در انتظار" || it.status=="وصول جزئی"}.sortedBy{it.due}
+                                item { InfoCard("چک‌های نزدیک به سررسید","تعداد: ${upcoming.size}\\n"+upcoming.take(20).joinToString("\\n"){"${it.due} — ${it.bank} — ${it.amount} ریال — ${it.status}"}) }
+                                item {
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.SpaceBetween) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("اعلان سررسید", color=Color.White, fontWeight=FontWeight.Bold)
+                                            Text("یادآوری در زمان تعیین‌شده حتی خارج از برنامه", color=Muted, fontSize=12.sp)
+                                        }
+                                        Switch(checked=ChequeReminders.enabled(context), onCheckedChange={ChequeReminders.setEnabled(context,it);refresh++})
+                                    }
+                                }
+                                item { Text("زمان یادآوری", color=Teal, fontWeight=FontWeight.Bold) }
+                                item {
+                                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp), modifier=Modifier.fillMaxWidth()) {
+                                        listOf(0,1,3,7).forEach { days ->
+                                            FilterChip(selected=ChequeReminders.leadDays(context)==days,
+                                                onClick={ChequeReminders.setLeadDays(context,days);refresh++},
+                                                label={Text(if(days==0) "روز سررسید" else "$days روز قبل")})
+                                        }
+                                    }
+                                }
+                                if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                                    item { ActionCard("اجازه نمایش اعلان","برای دریافت یادآوری، اجازه اعلان را به چک‌یار بدهید.",Icons.Default.NotificationsActive) {
+                                        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } }
+                                }
+                                item { ActionCard("به‌روزرسانی یادآوری‌ها","زمان‌بندی اعلان همه چک‌های باز را دوباره تنظیم می‌کند.",Icons.Default.Refresh) {
+                                    ChequeReminders.scheduleAll(context)
+                                    Toast.makeText(context,"یادآوری‌ها به‌روزرسانی شدند",Toast.LENGTH_SHORT).show()
+                                } }
+                                item { InfoCard("نکته مهم","تاریخ سررسید باید شمسی و به شکل سال/ماه/روز وارد شود؛ مانند ۱۴۰۵/۰۹/۲۶. اعلان در ساعت ۹ صبح روز انتخاب‌شده نمایش داده می‌شود. اگر برنامه در گوشی محدودیت اجرای پس‌زمینه داشته باشد، ممکن است اعلان با تأخیر برسد.") }
+                            }
+                            Page.OPERATIONS -> item { InfoCard("عملیات چک","برای ثبت وصول، برگشت یا پرداخت، ابتدا چک را از فهرست باز کنید. هر تغییر وضعیت در جدول تاریخچه ذخیره می‌شود و سابقه قبلی حذف نمی‌شود.") }
+                            Page.BACKUP -> {
+                                item { InfoCard("پشتیبان رمزگذاری‌شده","اطلاعات چک‌ها، اشخاص، تاریخچه و تصاویر پیوست در یک فایل رمزگذاری‌شده AES-GCM ذخیره می‌شود. گذرواژه را در جای امن نگه دارید؛ بدون آن بازیابی ممکن نیست.") }
+                                item { OutlinedTextField(value=backupPassword,onValueChange={backupPassword=it},label={Text("گذرواژه پشتیبان (حداقل ۸ نویسه)")},modifier=Modifier.fillMaxWidth(),singleLine=true)
+                                }
+                                item { ActionCard("ساخت فایل پشتیبان","ذخیره فایل رمزگذاری‌شده در محل دلخواه",Icons.Default.Lock) {
+                                    if (backupPassword.length < 8) backupMessage = "گذرواژه باید حداقل ۸ نویسه باشد"
+                                    else createBackup.launch("ChekYar-Backup-${System.currentTimeMillis()}.cyb")
+                                } }
+                                item { ActionCard("بازیابی از فایل پشتیبان","انتخاب فایل .cyb؛ اطلاعات فعلی جایگزین می‌شود",Icons.Default.Restore) {
+                                    if (backupPassword.length < 8) backupMessage = "ابتدا گذرواژه پشتیبان را وارد کنید"
+                                    else restoreBackup.launch(arrayOf("application/octet-stream","application/*"))
+                                } }
+                                if (backupMessage.isNotBlank()) item { InfoCard("نتیجه عملیات",backupMessage) }
+                                item { InfoCard("هشدار بازیابی","بازیابی پایگاه داده فعلی را جایگزین می‌کند. قبل از بازیابی، از اطلاعات فعلی پشتیبان بگیرید. پس از بازیابی برنامه را ببندید و دوباره اجرا کنید.") }
+                            }
+                            Page.SECURITY -> {
+                                item { InfoCard("امنیت و حریم خصوصی","قفل PIN با مشتق‌سازی PBKDF2 و salt تصادفی ذخیره می‌شود. اثر انگشت در صورت پشتیبانی دستگاه قابل فعال‌سازی است.") }
+                                item { SecuritySettings(context, activity, onLockNow = { unlocked = false }) }
+                            }
+                            Page.ASSISTANT -> item { FinancialAssistant(cheques) }
+                            Page.OCR -> {
+                                item { InfoCard("موتور OCR آفلاین","موتور Tesseract 5 با مدل رسمی فارسی (fas) و انگلیسی (eng) در خود گوشی اجرا می‌شود. فایل تصویر و متن استخراج‌شده به سرور ارسال نمی‌شود.") }
+                                item { InfoCard("پیش‌پردازش تصویر","تصویر ابتدا از نظر جهت افقی/عمودی و چرخش ۱۸۰ درجه ارزیابی می‌شود؛ سپس برای قالب تشخیص‌داده‌شده، نواحی تاریخ، مبلغ، گیرنده، شماره چک و شناسه صیادی جداگانه OCR می‌شوند. اصلاح پرسپکتیو و تشخیص خودکار چهار گوشه هنوز فعال نیست.") }
+                                item { InfoCard("بانک‌های هدف","برای هفت بانک تجارت، ملی، رفاه کارگران، کشاورزی، سامان، سپه و ملت، قالب‌های ناحیه‌ای اولیه و مستقل بر اساس نمونه‌های ارسالی تعریف شده است. انتخاب قالب بر پایه سربرگ خوانده‌شده انجام می‌شود؛ اگر سربرگ خوانا نباشد، OCR عمومی اجرا می‌شود.") }
+                                item { InfoCard("حدود دقت","میانگین اطمینان موتور از خروجی واقعی Tesseract خوانده می‌شود؛ درصد صحت هر فیلد یا تضمین تشخیص مبلغ و شناسه صیادی ارائه نمی‌شود. دست‌خط و اعداد ناخوانا باید دستی بازبینی شوند.") }
+                                item { InfoCard("مدل‌ها","مدل‌های fas.traineddata و eng.traineddata هنگام ساخت پروژه از مخزن رسمی Tesseract دریافت و داخل برنامه بسته‌بندی می‌شوند. پس از نصب، OCR بدون اینترنت کار می‌کند.") }
+                            }
+                            Page.ABOUT -> item { InfoCard("چک‌یار حرفه‌ای مستقل — نسخه ۱.۹.۰","نسخه مستقل اندروید. ذخیره اطلاعات و تاریخچه عملیات به‌صورت محلی انجام می‌شود.") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+private fun money(value: Long): String = java.text.NumberFormat.getIntegerInstance(java.util.Locale("fa", "IR")).format(value.coerceAtLeast(0))
+
+@Composable
+fun ReportDashboard(rows: List<Cheque>, allRows: List<Cheque>) {
+    val totalAmount = rows.sumOf { it.amount.coerceAtLeast(0L) }
+    val collected = rows.sumOf { q ->
+        if (q.status == "وصول‌شده" || q.status == "پرداخت‌شده") q.amount.coerceAtLeast(0L)
+        else q.collected.coerceIn(0L, q.amount.coerceAtLeast(0L))
+    }
+    val remaining = rows.filter { it.status == "در انتظار" || it.status == "وصول جزئی" }
+        .sumOf { (it.amount - it.collected).coerceAtLeast(0L) }
+    val incoming = rows.filter { it.kind.contains("دریافتی") }
+    val outgoing = rows.filter { it.kind.contains("پرداختی") }
+    val returned = rows.filter { it.status == "برگشتی" }
+    val paid = rows.filter { it.status == "وصول‌شده" || it.status == "پرداخت‌شده" }
+    val open = rows.filter { it.status == "در انتظار" || it.status == "وصول جزئی" }
+    val today = java.time.LocalDate.now()
+    val overdue = open.filter { q -> ChequeReminders.parseJalaliDate(q.due)?.isBefore(today) == true }
+    val upcoming = allRows.filter { it.status == "در انتظار" || it.status == "وصول جزئی" }
+        .filter { q -> ChequeReminders.parseJalaliDate(q.due)?.isAfter(today) == true }
+        .sortedBy { ChequeReminders.parseJalaliDate(it.due) }.take(5)
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            Metric("تعداد چک‌ها", rows.size.toString(), Modifier.weight(1f))
+            Metric("مجموع مبلغ", "${money(totalAmount)} ریال", Modifier.weight(1f))
+        }
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            Metric("وصول‌شده", "${money(collected)} ریال", Modifier.weight(1f))
+            Metric("مانده تعهدات", "${money(remaining)} ریال", Modifier.weight(1f))
+        }
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            Metric("چک‌های برگشتی", returned.size.toString(), Modifier.weight(1f))
+            Metric("سررسید گذشته باز", overdue.size.toString(), Modifier.weight(1f))
+        }
+        InfoCard("تفکیک نوع چک",
+            "دریافتی: ${incoming.size} فقره — ${money(incoming.sumOf { it.amount })} ریال\n" +
+            "پرداختی: ${outgoing.size} فقره — ${money(outgoing.sumOf { it.amount })} ریال")
+        InfoCard("وضعیت چک‌ها",
+            "در انتظار / وصول جزئی: ${open.size} فقره\n" +
+            "وصول‌شده / پرداخت‌شده: ${paid.size} فقره\n" +
+            "برگشتی: ${returned.size} فقره\n" +
+            "لغوشده: ${rows.count { it.status == "لغوشده" }} فقره")
+        Text("ترکیب مبلغ بر اساس وضعیت", color=Teal, fontWeight=FontWeight.Bold)
+        ReportBar("وصول‌شده", collected, totalAmount)
+        ReportBar("مانده", remaining, totalAmount)
+        ReportBar("برگشتی", returned.sumOf { (it.amount-it.collected).coerceAtLeast(0L) }, totalAmount)
+        if (overdue.isNotEmpty()) InfoCard("چک‌های سررسیدگذشته", overdue.sortedBy { it.due }.take(10).joinToString("\n") {
+            "${it.due} — ${it.bank} — ${money((it.amount-it.collected).coerceAtLeast(0L))} ریال"
+        })
+        if (upcoming.isNotEmpty()) InfoCard("سررسیدهای پیش‌رو در کل پرونده", upcoming.joinToString("\n") {
+            "${it.due} — ${it.bank} — ${money((it.amount-it.collected).coerceAtLeast(0L))} ریال"
+        })
+        if (rows.isEmpty()) InfoCard("داده‌ای در این بازه نیست", "برای بازه انتخاب‌شده چکی با تاریخ سررسید قابل تشخیص پیدا نشد.")
+        Text("مجموع ثبت‌شده در کل پرونده: ${allRows.size} فقره", color=Muted, fontSize=11.sp)
+    }
+}
+
+@Composable
+fun ReportBar(label: String, value: Long, total: Long) {
+    val fraction = if (total > 0L) (value.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
+    Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceBetween) {
+            Text("${money(value)} ریال", color=Color.White, fontSize=12.sp)
+            Text(label, color=Muted, fontSize=12.sp)
+        }
+        Box(Modifier.fillMaxWidth().height(10.dp), contentAlignment=Alignment.CenterStart) {
+            androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+                drawRoundRect(color=Panel, cornerRadius=androidx.compose.ui.geometry.CornerRadius(12.dp.toPx()))
+                drawRoundRect(color=Teal, size=size.copy(width=size.width*fraction),
+                    cornerRadius=androidx.compose.ui.geometry.CornerRadius(12.dp.toPx()))
+            }
+        }
+    }
+}
+
+@Composable fun HeaderCard(page:Page) {
+    Card(colors=CardDefaults.cardColors(containerColor=Panel),shape=RoundedCornerShape(22.dp),modifier=Modifier.fillMaxWidth()) {
+        if (page == Page.SCAN) {
+            Row(Modifier.padding(14.dp), verticalAlignment=Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), horizontalAlignment=Alignment.End) {
+                    Text(page.title,color=Gold,fontSize=20.sp,fontWeight=FontWeight.Bold)
+                    Text("دستیار هوشمند مدیریت چک",color=Muted,fontSize=12.sp)
+                }
+                Image(painterResource(R.drawable.chekyar_robot), contentDescription="ربات سه‌بعدی چک‌یار",
+                    modifier=Modifier.size(width=104.dp,height=112.dp), contentScale=ContentScale.Fit)
+            }
+        } else {
+            Column(Modifier.padding(16.dp),horizontalAlignment=Alignment.End) {
+                Text(page.title,color=Gold,fontSize=20.sp,fontWeight=FontWeight.Bold)
+                Text("دستیار هوشمند مدیریت چک",color=Muted,fontSize=12.sp)
+            }
+        }
+    }
+}
+@Composable fun Metric(title:String,value:String,modifier:Modifier=Modifier) {
+    Card(modifier,colors=CardDefaults.cardColors(containerColor=Panel),shape=RoundedCornerShape(16.dp)) {
+        Column(Modifier.padding(12.dp).fillMaxWidth(),horizontalAlignment=Alignment.End) {
+            Text(title,color=Muted,fontSize=11.sp); Text(value,color=Gold,fontWeight=FontWeight.Bold,fontSize=19.sp)
+        }
+    }
+}
+@Composable fun InfoCard(title:String,body:String) {
+    Card(colors=CardDefaults.cardColors(containerColor=Panel),shape=RoundedCornerShape(18.dp),modifier=Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(15.dp),horizontalAlignment=Alignment.End) {
+            Text(title,color=Teal,fontWeight=FontWeight.Bold); Spacer(Modifier.height(5.dp))
+            Text(body,color=Color.White,textAlign=TextAlign.End,fontSize=13.sp)
+        }
+    }
+}
+@Composable fun ActionCard(title:String,body:String,icon:androidx.compose.ui.graphics.vector.ImageVector,onClick:()->Unit) {
+    Card(colors=CardDefaults.cardColors(containerColor=Panel),shape=RoundedCornerShape(18.dp),modifier=Modifier.fillMaxWidth().clickable{onClick()}) {
+        Row(Modifier.padding(15.dp),verticalAlignment=Alignment.CenterVertically) {
+            Icon(icon,null,tint=Gold,modifier=Modifier.size(26.dp)); Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f),horizontalAlignment=Alignment.End) {
+                Text(title,color=Color.White,fontWeight=FontWeight.Bold); Text(body,color=Muted,fontSize=12.sp)
+            }
+        }
+    }
+}
+@Composable fun LocalImageCard(path:String) {
+    val bitmap= remember(path) { BitmapFactory.decodeFile(path) }
+    if(bitmap!=null) Card(colors=CardDefaults.cardColors(containerColor=Panel),shape=RoundedCornerShape(18.dp),modifier=Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp),horizontalAlignment=Alignment.End) {
+            Text("تصویر چک",color=Teal,fontWeight=FontWeight.Bold)
+            Image(bitmap.asImageBitmap(),null,Modifier.fillMaxWidth().heightIn(max=280.dp),contentScale=androidx.compose.ui.layout.ContentScale.Fit)
+        }
+    }
+}
+private fun copyImage(context:Context,uri:Uri):String = runCatching {
+    val file=File(context.filesDir,"cheque_${System.currentTimeMillis()}.jpg")
+    context.contentResolver.openInputStream(uri)!!.use { input -> FileOutputStream(file).use { output -> input.copyTo(output) } }
+    file.absolutePath
+}.getOrDefault("")
+private fun saveBitmap(context:Context,bmp:Bitmap):String = runCatching {
+    val file=File(context.filesDir,"cheque_${System.currentTimeMillis()}.jpg")
+    FileOutputStream(file).use { bmp.compress(Bitmap.CompressFormat.JPEG,88,it) }
+    file.absolutePath
+}.getOrDefault("")
+
+
+
+private fun normalizeAssistantText(value: String): String {
+    val digits = value.map { ch ->
+        when (ch) {
+            in '۰'..'۹' -> ('0'.code + ch.code - '۰'.code).toChar()
+            in '٠'..'٩' -> ('0'.code + ch.code - '٠'.code).toChar()
+            'ي' -> 'ی'
+            'ك' -> 'ک'
+            else -> ch
+        }
+    }.joinToString("")
+    return digits.lowercase().replace(Regex("[؟?!.،,؛;:]+"), " ")
+        .replace(Regex("\\s+"), " ").trim()
+}
+
+private fun assistantMoney(value: Long): String =
+    java.text.NumberFormat.getIntegerInstance(java.util.Locale("fa", "IR")).format(value.coerceAtLeast(0))
+
+private fun chequeBalance(q: Cheque): Long =
+    if (q.status == "لغوشده" || q.status == "وصول‌شده" || q.status == "پرداخت‌شده") 0L
+    else (q.amount - q.collected).coerceAtLeast(0L)
+
+private fun answerFinancialQuestion(question: String, rows: List<Cheque>): String {
+    val q = normalizeAssistantText(question)
+    if (q.isBlank()) return "سؤال را بنویسید یا یکی از پیشنهادها را انتخاب کنید."
+    val today = java.time.LocalDate.now()
+    val active = rows.filter { it.status != "لغوشده" }
+    val received = active.filter { normalizeAssistantText(it.kind).contains("دریافتی") }
+    val paidOut = active.filter { normalizeAssistantText(it.kind).contains("پرداختی") }
+    val returned = rows.filter { it.status == "برگشتی" }
+    val waiting = active.filter { it.status == "در انتظار" || it.status == "وصول جزئی" }
+    val overdue = waiting.filter {
+        ChequeReminders.parseJalaliDate(it.due)?.isBefore(today) == true
+    }.sortedBy { ChequeReminders.parseJalaliDate(it.due) }
+    val upcoming = waiting.filter {
+        val d = ChequeReminders.parseJalaliDate(it.due)
+        d != null && !d.isBefore(today)
+    }.sortedBy { ChequeReminders.parseJalaliDate(it.due) }
+
+    fun amount(list: List<Cheque>) = list.sumOf { it.amount.coerceAtLeast(0L) }
+    fun balance(list: List<Cheque>) = list.sumOf { chequeBalance(it) }
+    fun listLines(list: List<Cheque>, limit: Int = 8): String =
+        list.take(limit).joinToString("\n") {
+            "• ${it.due.ifBlank { "بدون تاریخ" }} | ${it.bank.ifBlank { "بانک نامشخص" }} | ${assistantMoney(chequeBalance(it))} ریال | ${it.status}"
+        }.ifBlank { "موردی در این گروه ثبت نشده است." }
+
+    if (listOf("سلام", "درود", "راهنما", "چه سوال", "چیکار").any { q.contains(it) }) {
+        return "سلام! من دستیار آفلاین چک‌یار هستم و پاسخ‌ها را از اطلاعات ثبت‌شده همین گوشی استخراج می‌کنم.\n" +
+            "می‌توانید درباره مجموع چک‌ها، دریافتی و پرداختی، مانده تعهدات، چک‌های برگشتی، سررسیدهای گذشته یا نزدیک و وضعیت یک بانک سؤال کنید."
+    }
+    if (listOf("برگشت", "برگشتی").any { q.contains(it) }) {
+        return "چک‌های برگشتی: ${returned.size} فقره\nمبلغ اسمی: ${assistantMoney(amount(returned))} ریال\nمانده محاسباتی: ${assistantMoney(balance(returned))} ریال\n${listLines(returned)}"
+    }
+    if (listOf("گذشته", "معوق", "دیرکرد", "عقب افتاده").any { q.contains(it) }) {
+        return "چک‌های سررسیدگذشته و هنوز باز: ${overdue.size} فقره\nمانده مجموع: ${assistantMoney(balance(overdue))} ریال\n${listLines(overdue)}"
+    }
+    if (listOf("نزدیک", "آینده", "بعدی", "سررسید").any { q.contains(it) }) {
+        return "چک‌های باز با سررسید امروز و آینده: ${upcoming.size} فقره\nمانده مجموع: ${assistantMoney(balance(upcoming))} ریال\n${listLines(upcoming)}"
+    }
+    if (listOf("وصول", "دریافت", "دریافتی").any { q.contains(it) }) {
+        val collected = received.sumOf { it.collected.coerceIn(0L, it.amount.coerceAtLeast(0L)) }
+        return "چک‌های دریافتی: ${received.size} فقره\nمبلغ اسمی: ${assistantMoney(amount(received))} ریال\nمبلغ وصول‌شده ثبت‌شده: ${assistantMoney(collected)} ریال\nمانده دریافتی: ${assistantMoney(balance(received))} ریال"
+    }
+    if (listOf("پرداخت", "پرداختی", "خرج").any { q.contains(it) }) {
+        val collected = paidOut.sumOf { it.collected.coerceIn(0L, it.amount.coerceAtLeast(0L)) }
+        return "چک‌های پرداختی: ${paidOut.size} فقره\nمبلغ اسمی: ${assistantMoney(amount(paidOut))} ریال\nمبلغ پرداخت‌شده ثبت‌شده: ${assistantMoney(collected)} ریال\nمانده پرداختی: ${assistantMoney(balance(paidOut))} ریال"
+    }
+    if (listOf("مانده", "تعهد", "بدهی", "طلب").any { q.contains(it) }) {
+        return "مانده تعهدات چک‌های باز: ${assistantMoney(balance(waiting))} ریال\nتعداد چک‌های باز: ${waiting.size} فقره\nاین عدد از مبلغ چک منهای وصول/پرداخت ثبت‌شده محاسبه شده و چک‌های لغوشده را شامل نمی‌شود."
+    }
+    if (listOf("جمع", "مجموع", "کل", "آمار", "خلاصه").any { q.contains(it) }) {
+        val total = active.sumOf { it.amount.coerceAtLeast(0L) }
+        val settled = active.sumOf {
+            if (it.status == "وصول‌شده" || it.status == "پرداخت‌شده") it.amount.coerceAtLeast(0L)
+            else it.collected.coerceIn(0L, it.amount.coerceAtLeast(0L))
+        }
+        return "خلاصه پرونده مالی:\n" +
+            "کل چک‌های ثبت‌شده: ${rows.size} فقره (لغوشده: ${rows.count { it.status == "لغوشده" }})\n" +
+            "مبلغ اسمی چک‌های فعال: ${assistantMoney(total)} ریال\n" +
+            "وصول/پرداخت ثبت‌شده: ${assistantMoney(settled)} ریال\n" +
+            "مانده تعهدات: ${assistantMoney(balance(waiting))} ریال\n" +
+            "دریافتی: ${received.size} فقره | پرداختی: ${paidOut.size} فقره | برگشتی: ${returned.size} فقره"
+    }
+
+    val bankMatch = rows.map { it.bank }.filter { it.isNotBlank() }.distinct()
+        .firstOrNull { normalizeAssistantText(it).let { bank -> bank.length >= 2 && q.contains(bank) } }
+    if (bankMatch != null) {
+        val bankRows = rows.filter { normalizeAssistantText(it.bank) == normalizeAssistantText(bankMatch) }
+        return "گزارش بانک $bankMatch:\nتعداد: ${bankRows.size} فقره\nمبلغ اسمی: ${assistantMoney(amount(bankRows))} ریال\nمانده: ${assistantMoney(balance(bankRows))} ریال\n${listLines(bankRows)}"
+    }
+
+    val matches = rows.filter { item ->
+        listOf(item.bank, item.serial, item.issuer, item.payee, item.sayad, item.due)
+            .any { field -> field.isNotBlank() && normalizeAssistantText(field).let { it.length >= 2 && q.contains(it) } }
+    }
+    if (matches.isNotEmpty()) {
+        return "موارد منطبق با سؤال (${matches.size} فقره):\n${listLines(matches, 10)}"
+    }
+    return "برای این سؤال پاسخ مشخصی در داده‌های ثبت‌شده پیدا نکردم.\nمی‌توانید سؤال را دقیق‌تر بنویسید؛ مثلاً «مانده تعهدات چقدر است؟»، «چک‌های برگشتی را نشان بده» یا «سررسیدهای گذشته کدام‌اند؟»"
+}
+
+@Composable
+fun FinancialAssistant(rows: List<Cheque>) {
+    var question by remember { mutableStateOf("") }
+    var answer by remember { mutableStateOf("سلام! سؤال مالی خود را بپرسید. پاسخ‌ها به‌صورت آفلاین و بر اساس چک‌های ثبت‌شده در همین دستگاه محاسبه می‌شوند.") }
+    val suggestions = listOf("خلاصه وضعیت مالی من", "مانده تعهدات چقدر است؟", "چک‌های سررسیدگذشته را نشان بده", "چک‌های نزدیک به سررسید", "چک‌های برگشتی", "وضعیت چک‌های دریافتی", "وضعیت چک‌های پرداختی")
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.End) {
+        InfoCard("دستیار مالی آفلاین", "پاسخ‌ها مستقیماً از پایگاه داده محلی استخراج می‌شوند؛ اطلاعات مالی به سرویس بیرونی ارسال نمی‌شود.")
+        Text("سؤال‌های پیشنهادی", color = Teal, fontWeight = FontWeight.Bold)
+        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            suggestions.forEach { suggestion ->
+                OutlinedButton(onClick = {
+                    question = suggestion
+                    answer = answerFinancialQuestion(suggestion, rows)
+                }, modifier = Modifier.fillMaxWidth()) { Text(suggestion, textAlign = TextAlign.End) }
+            }
+        }
+        OutlinedTextField(
+            value = question,
+            onValueChange = { question = it },
+            label = { Text("سؤال خود را درباره چک‌ها بنویسید") },
+            placeholder = { Text("مثلاً مجموع مانده چک‌های پرداختی چقدر است؟") },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 2,
+            maxLines = 4
+        )
+        Button(onClick = { answer = answerFinancialQuestion(question, rows) }, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Default.Send, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("دریافت پاسخ")
+        }
+        InfoCard("پاسخ دستیار", answer)
+        Text("تعداد رکوردهای مبنای پاسخ: ${rows.size}", color = Muted, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun SecurityGate(context: Context, activity: MainActivity, onUnlocked: () -> Unit, onPinChanged: () -> Unit) {
+    var pin by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf("") }
+    var biometricAvailable by remember { mutableStateOf(false) }
+    val configured = AppSecurity.configured(context)
+    val executor = remember { ContextCompat.getMainExecutor(context) }
+    val prompt = remember {
+        BiometricPrompt(activity, executor, object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) { onUnlocked() }
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) { message = errString.toString() }
+            override fun onAuthenticationFailed() { message = "احراز هویت انجام نشد؛ دوباره تلاش کنید." }
+        })
+    }
+    LaunchedEffect(Unit) {
+        val manager = androidx.biometric.BiometricManager.from(context)
+        biometricAvailable = manager.canAuthenticate(androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG or androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL) == androidx.biometric.BiometricManager.BIOMETRIC_SUCCESS
+    }
+    MaterialTheme(colorScheme = darkColorScheme(primary=Teal, secondary=Gold, background=Navy, surface=Panel, onSurface=Color.White)) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement=Arrangement.Center, horizontalAlignment=Alignment.CenterHorizontally) {
+                Text("چک‌یار حرفه‌ای", color=Gold, fontSize=26.sp, fontWeight=FontWeight.Bold)
+                Spacer(Modifier.height(12.dp))
+                Text(if(configured) "برای ورود، رمز امنیتی را وارد کنید" else "برای حفاظت از اطلاعات، رمز ورود بسازید", color=Color.White)
+                Spacer(Modifier.height(18.dp))
+                OutlinedTextField(value=pin, onValueChange={ pin=it.filter(Char::isDigit).take(12) }, label={Text("رمز ۴ تا ۱۲ رقمی")}, visualTransformation=PasswordVisualTransformation(), singleLine=true)
+                if (!configured) {
+                    OutlinedTextField(value=confirm, onValueChange={confirm=it.filter(Char::isDigit).take(12)}, label={Text("تکرار رمز")}, visualTransformation=PasswordVisualTransformation(), singleLine=true)
+                }
+                Spacer(Modifier.height(12.dp))
+                Button(onClick={
+                    if (!configured) {
+                        if(pin.length !in 4..12) message="رمز باید حداقل ۴ رقم باشد"
+                        else if(pin != confirm) message="رمز و تکرار آن یکسان نیست"
+                        else runCatching { AppSecurity.setPin(context,pin) }.onSuccess { onPinChanged(); onUnlocked() }.onFailure { message=it.message ?: "خطا" }
+                    } else {
+                        if(AppSecurity.verify(context,pin)) onUnlocked() else message="رمز نادرست است"
+                    }
+                }) { Text(if(configured) "ورود" else "ثبت رمز امنیتی") }
+                if(configured && biometricAvailable && AppSecurity.biometricEnabled(context)) {
+                    TextButton(onClick={
+                        prompt.authenticate(BiometricPrompt.PromptInfo.Builder()
+                            .setTitle("ورود امن به چک‌یار")
+                            .setSubtitle("اثر انگشت یا قفل امنیتی دستگاه")
+                            .setAllowedAuthenticators(androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG or androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                            .build())
+                    }) { Text("ورود با اثر انگشت / قفل دستگاه") }
+                }
+                if(message.isNotBlank()) Text(message,color=Gold)
+                if(configured) Text("در صورت فراموشی PIN، راه بازیابی امن استفاده از فایل پشتیبان و نصب مجدد برنامه است؛ مسیر مخفی برای دور زدن قفل وجود ندارد.",color=Muted,fontSize=12.sp,textAlign=TextAlign.Center)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecuritySettings(context: Context, activity: MainActivity, onLockNow: () -> Unit) {
+    var oldPin by remember { mutableStateOf("") }
+    var newPin by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf("") }
+    var timeout by remember { mutableStateOf(AppSecurity.timeout(context).toString()) }
+    var biometricEnabled by remember { mutableStateOf(AppSecurity.biometricEnabled(context)) }
+    val canBiometric = androidx.biometric.BiometricManager.from(context).canAuthenticate(
+        androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG or androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+    ) == androidx.biometric.BiometricManager.BIOMETRIC_SUCCESS
+    Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
+        Text("قفل خودکار", color=Teal, fontWeight=FontWeight.Bold)
+        listOf("فوری" to 0L, "۱ دقیقه" to 60_000L, "۵ دقیقه" to 300_000L, "۱۵ دقیقه" to 900_000L, "خاموش" to -1L).forEach { (label,value) ->
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                RadioButton(selected=AppSecurity.timeout(context)==value, onClick={AppSecurity.setTimeout(context,value);timeout=value.toString()})
+                Text(label,color=Color.White)
+            }
+        }
+        Divider(color=Muted)
+        Text("ورود زیست‌سنجی",color=Teal,fontWeight=FontWeight.Bold)
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Switch(checked=biometricEnabled, onCheckedChange={ enabled ->
+                if (!canBiometric && enabled) message="این دستگاه احراز هویت زیست‌سنجی سازگار ندارد"
+                else { biometricEnabled=enabled; AppSecurity.setBiometricEnabled(context,enabled) }
+            })
+            Text(if(canBiometric) "فعال‌سازی اثر انگشت / قفل دستگاه" else "این دستگاه قابلیت سازگار ندارد",color=Color.White)
+        }
+        Divider(color=Muted)
+        Text("تغییر رمز PIN",color=Teal,fontWeight=FontWeight.Bold)
+        OutlinedTextField(oldPin,{oldPin=it.filter(Char::isDigit).take(12)},label={Text("رمز فعلی")},visualTransformation=PasswordVisualTransformation(),modifier=Modifier.fillMaxWidth())
+        OutlinedTextField(newPin,{newPin=it.filter(Char::isDigit).take(12)},label={Text("رمز جدید")},visualTransformation=PasswordVisualTransformation(),modifier=Modifier.fillMaxWidth())
+        OutlinedTextField(confirm,{confirm=it.filter(Char::isDigit).take(12)},label={Text("تکرار رمز جدید")},visualTransformation=PasswordVisualTransformation(),modifier=Modifier.fillMaxWidth())
+        Button(onClick={
+            when {
+                !AppSecurity.verify(context,oldPin) -> message="رمز فعلی صحیح نیست"
+                newPin.length !in 4..12 -> message="رمز جدید باید ۴ تا ۱۲ رقم باشد"
+                newPin != confirm -> message="تکرار رمز جدید مطابقت ندارد"
+                else -> runCatching { AppSecurity.setPin(context,newPin) }.onSuccess { message="رمز با موفقیت تغییر کرد";oldPin="";newPin="";confirm="" }.onFailure { message=it.message ?: "خطا" }
+            }
+        }) { Text("ذخیره رمز جدید") }
+        OutlinedButton(onClick=onLockNow, modifier=Modifier.fillMaxWidth()) { Text("قفل‌کردن برنامه همین حالا") }
+        if(message.isNotBlank()) Text(message,color=Gold)
+    }
+}
